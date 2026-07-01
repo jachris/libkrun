@@ -1,6 +1,11 @@
 // Copyright 2026 Super Rad Company
 // SPDX-License-Identifier: Apache-2.0
 
+// Fork change: the host-resident-memory sampler below is neutralised — see
+// install_host_resident_memory_sampler. The mincore helpers are kept (dead)
+// to keep the diff from upstream minimal.
+#![allow(dead_code, unused_imports, unused_variables)]
+
 use std::io;
 use std::sync::Mutex;
 
@@ -44,20 +49,16 @@ pub(crate) fn install_host_resident_memory_sampler(
     guest_memory: &GuestMemoryMmap,
     arch_memory_info: &ArchMemoryInfo,
 ) {
-    let guest_memory = guest_memory.clone();
-    let ranges = guest_memory_ranges(arch_memory_info);
-    let page_size = page_size();
-    let residency = Mutex::new(ResidencyBuffer::new());
-
-    metrics.set_memory_host_resident_sampler(move || {
-        match host_resident_memory_bytes(&guest_memory, &ranges, page_size, &residency) {
-            Ok(bytes) => Some(bytes),
-            Err(err) => {
-                debug!("failed to sample host-resident guest memory: {err}");
-                None
-            }
-        }
-    });
+    // Fork change: DO NOT register the mincore-based sampler. The original
+    // closure ran mincore(2) over the ENTIRE guest memory mapping on every
+    // metrics snapshot (~1s cadence), holding the kernel mmap_lock for ~860 ms
+    // on a 48 GiB guest. That blocks the VMM's virtio device worker threads,
+    // freezing all guest<->host I/O (e.g. an interactive terminal) for that
+    // window every tick. host-resident guest memory is an unused capacity
+    // diagnostic for our use case, so register a no-op and keep snapshots
+    // O(1). CPU / memory (balloon) / disk / net metrics are unaffected.
+    let _ = (guest_memory, arch_memory_info);
+    metrics.set_memory_host_resident_sampler(|| None);
 }
 
 fn host_resident_memory_bytes(
